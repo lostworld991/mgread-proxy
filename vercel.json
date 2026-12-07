@@ -15,7 +15,7 @@
   "functions": {
     "api/proxy.js": {
       "maxDuration": 30,
-      "memory": 256
+      "memory": 512
     }
   }
 }
