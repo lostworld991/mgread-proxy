@@ -70,7 +70,6 @@ module.exports = async function handler(req, res) {
       "transfer-encoding",
       "connection",
       "keep-alive",
-      "set-cookie",
       "content-security-policy",
       "strict-transport-security",
       "x-frame-options",
@@ -94,6 +93,25 @@ module.exports = async function handler(req, res) {
     }
 
     let data = body.data;
+
+    // If Cloudflare challenge page, pass it through as-is so browser can solve it.
+    // The challenge sets cf_clearance cookie which subsequent requests will carry.
+    const isChallenge = body.statusCode === 403 && data &&
+      data.toString("utf-8").includes("challenge-platform");
+    if (isChallenge) {
+      // Rewrite challenge page URLs to stay on proxy domain
+      let html = data.toString("utf-8");
+      // Fix the challenge script src to point at origin
+      html = html.replace(
+        /src\s*=\s*'\/cdn-cgi\//g,
+        `src='${ORIGIN}/cdn-cgi/`
+      );
+      data = Buffer.from(html, "utf-8");
+      res.setHeader("Content-Type", "text/html; charset=UTF-8");
+      res.setHeader("Content-Length", data.length);
+      res.end(data);
+      return;
+    }
 
     // Rewrite URLs in HTML/JS/CSS so navigation stays on proxy,
     // but images point directly at origin
@@ -148,19 +166,29 @@ function isBlockedPath(path) {
 }
 
 function buildUpstreamHeaders(req, parsed) {
+  const ua = req.headers["user-agent"] ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
   const headers = {
     Host: ORIGIN_HOST,
-    "User-Agent":
-      req.headers["user-agent"] ||
-      "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
-    Accept: req.headers["accept"] || "*/*",
+    "User-Agent": ua,
+    Accept: req.headers["accept"] || "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": req.headers["accept-language"] || "en-US,en;q=0.9",
     "Accept-Encoding": "gzip, deflate, br",
     Referer: ORIGIN + "/",
+    "Sec-Fetch-Dest": req.headers["sec-fetch-dest"] || "document",
+    "Sec-Fetch-Mode": req.headers["sec-fetch-mode"] || "navigate",
+    "Sec-Fetch-Site": req.headers["sec-fetch-site"] || "none",
+    "Sec-Fetch-User": "?1",
+    "Sec-CH-UA": req.headers["sec-ch-ua"] || '"Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-CH-UA-Mobile": req.headers["sec-ch-ua-mobile"] || "?0",
+    "Sec-CH-UA-Platform": req.headers["sec-ch-ua-platform"] || '"Windows"',
+    "Upgrade-Insecure-Requests": "1",
+    "Cache-Control": "max-age=0",
     Connection: "keep-alive",
   };
 
-  // Forward cookies for logged-in features
+  // Forward cookies — critical for Cloudflare clearance
   if (req.headers["cookie"]) {
     headers["Cookie"] = req.headers["cookie"];
   }
@@ -168,6 +196,14 @@ function buildUpstreamHeaders(req, parsed) {
   // Forward content-type for POST requests
   if (req.headers["content-type"]) {
     headers["Content-Type"] = req.headers["content-type"];
+  }
+
+  // Forward real client IP so Cloudflare sees a real user, not a datacenter
+  const clientIp = req.headers["x-forwarded-for"]
+    ? req.headers["x-forwarded-for"].split(",")[0].trim()
+    : req.headers["x-real-ip"];
+  if (clientIp) {
+    headers["X-Forwarded-For"] = clientIp;
   }
 
   return headers;
